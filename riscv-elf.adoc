@@ -924,6 +924,7 @@ data values in big-endian byte order:
 * `R_RISCV_TLS_TPREL32`
 * `R_RISCV_RELATIVE`
 * `R_RISCV_IRELATIVE`
+* `R_RISCV_DLS_RELATIVE`
 * `R_RISCV_GOT32_PCREL`
 * `R_RISCV_TLSDESC`
 
@@ -1258,8 +1259,8 @@ Description:: Additional information about the relocation
                                             <| Same as the paired high-part relocation
 .2+| 65      .2+| TLSDESC_CALL      .2+| Static  |                   .2+| Annotate call to TLS descriptor resolver function, `%tlsdesc_call(address of %tlsdesc_hi)`, for relaxation purposes only
                                             <|
-.2+| 66      .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for future standard use
-                                            <|
+.2+| 66      .2+| DLS_RELATIVE      .2+| Dynamic | _wordclass_       .2+| Adjust a DLS offset (A) to its run-time address (`DLS_BASE + A`), see <<dls-relocations>>
+                                            <| DLS_BASE + A
 .2+| 67-76   .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for Y base ISA
                                             <|
 .2+| 77-190  .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for future standard use
@@ -1326,6 +1327,7 @@ calculation:
 | GP        | Value of `__global_pointer$` symbol
 | TLSMODULE | TLS module index for the object containing the symbol
 | TLSOFFSET | TLS static block offset (relative to `tp`) for the object containing the symbol
+| DLS_BASE  | Run-time base address of the relocating object's Dynamically Linked Storage (`PT_DLS`) allocation (`dls_bias` in gABI)
 |===
 
 **Global Pointer**: It is assumed that program startup code will load the value
@@ -1896,6 +1898,34 @@ The linker can use the relocations to recognize the sequence and to perform rela
 
 - Instructions outside the sequence that do not clobber the registers used within the sequence may be inserted in-between the instructions of the sequence (known as instruction scheduling).
 - Instructions in the sequence with no data dependency may be reordered. In the preceding example, the only instructions that can be reordered are `lw` and `addi`.
+
+[[dls-relocations]]
+==== Dynamically Linked Storage Relocations
+
+`R_RISCV_DLS_RELATIVE` (code 66) relocates a _wordclass_ storage unit
+(_word32_ for ILP32 or _word64_ for LP64) to `DLS_BASE + A` (computed as
+unsigned modulo-address-width addition), where `DLS_BASE` is the run-time base
+address of the relocating object's Dynamically Linked Storage (`PT_DLS`)
+allocation (denoted `dls_bias` in <<gabi>>) and `A` is a zero-based byte offset
+within the `PT_DLS` allocation (normally in `[0, p_memsz]`; dynamic linkers
+need not range-check it).
+
+The symbol index in `r_info` must be `STN_UNDEF` (0). The presence of
+`R_RISCV_DLS_RELATIVE` in an executable or shared object that lacks a `PT_DLS`
+program header entry is an error.
+
+Target routing and value computation are orthogonal as specified in <<gabi>>:
+when the target storage unit `[r_offset, r_offset + wordsize)` lies wholly
+within `[p_vaddr, p_vaddr + p_filesz)` of `PT_DLS`, the relocation operates on
+`DLS_BASE + (r_offset - p_vaddr)` in the run-time DLS allocation; otherwise it
+operates on the `PT_LOAD` image. In either case `R_RISCV_DLS_RELATIVE` computes
+`DLS_BASE + A`, whereas `R_RISCV_RELATIVE` continues to compute `B + A`.
+
+Compact `SHT_RELR` encoding of `R_RISCV_DLS_RELATIVE` relocations uses
+`DT_DLS_RELR` and `DT_DLS_RELRSZ`. Static linkers should order unpacked
+`R_RISCV_DLS_RELATIVE` relocations ahead of `R_RISCV_IRELATIVE`, and dynamic
+linkers must apply all DLS relocations (`DT_DLS_RELR` and unpacked
+`R_RISCV_DLS_RELATIVE`) before invoking any `R_RISCV_IRELATIVE` resolver.
 
 === Sections
 
@@ -2505,7 +2535,9 @@ Relaxation result:
   global-pointer-relative instruction.
 
   Condition:: Global-pointer relaxation requires that Tag_RISCV_x3_reg_usage
-  must be 0 or 1, and offset between global-pointer and symbol is within +-2KiB,
+  must be 0 or 1, the target symbol is not defined in a Dynamically Linked
+  Storage (`SHF_DLS`) section when linking with `PT_DLS`, and offset between
+  global-pointer and symbol is within +-2KiB,
   `R_RISCV_PCREL_LO12_I` and `R_RISCV_PCREL_LO12_S` resolved as indirect
   relocation pointer. It will always point to another `R_RISCV_PCREL_HI20`
   relocation, the symbol pointed by `R_RISCV_PCREL_HI20` will be used in
@@ -2609,7 +2641,9 @@ NOTE: Tag_RISCV_x3_reg_usage is treated as 0 if it is not present.
   such a symbol is handled as if it were an absolute symbol at address 0.
 
   - If the symbol is relative, it's bound at link time to be within the
-  object. It should not be of the GNU ifunc type. Additionally, the offset
+  object. It should not be of the GNU ifunc type and must not be defined in a
+  Dynamically Linked Storage (`SHF_DLS`) section when linking with `PT_DLS`.
+  Additionally, the offset
   between the location of the `R_RISCV_GOT_HI20` and the target symbol should
   be within a range of +-2GiB.
 
