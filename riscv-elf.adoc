@@ -1263,7 +1263,11 @@ Description:: Additional information about the relocation
                                             <| DLS_BASE + A
 .2+| 67-76   .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for Y base ISA
                                             <|
-.2+| 77-190  .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for future standard use
+.2+| 77      .2+| DLS_LO12_I        .2+| Static  | _I-Type_          .2+| Low 12-bit signed offset for DLS GOT relaxation, `%dls_lo(label+offset)`, see <<dls-relaxation>>
+                                            <| Delta_DLS + A
+.2+| 78      .2+| DLS_LO12_S        .2+| Static  | _S-Type_          .2+| Low 12-bit signed offset for DLS GOT relaxation, `%dls_lo(label+offset)`, see <<dls-relaxation>>
+                                            <| Delta_DLS + A
+.2+| 79-190  .2+| *Reserved*                          .2+| -       |                   .2+| Reserved for future standard use
                                             <|
 .2+| 191     .2+| VENDOR        .2+| Static  |                   .2+| Paired with a vendor-specific relocation and must be placed immediately before it, indicates which vendor owns the relocation.
                                             <|
@@ -1328,6 +1332,7 @@ calculation:
 | TLSMODULE | TLS module index for the object containing the symbol
 | TLSOFFSET | TLS static block offset (relative to `tp`) for the object containing the symbol
 | DLS_BASE  | Run-time base address of the relocating object's Dynamically Linked Storage (`PT_DLS`) allocation (`dls_bias` in gABI)
+| Delta_DLS | Intra-`PT_DLS` byte displacement `off(target) - off(anchor_k)` for DLS GOT relaxation (`0` when unrelaxed)
 |===
 
 **Global Pointer**: It is assumed that program startup code will load the value
@@ -1926,6 +1931,50 @@ Compact `SHT_RELR` encoding of `R_RISCV_DLS_RELATIVE` relocations uses
 `R_RISCV_DLS_RELATIVE` relocations ahead of `R_RISCV_IRELATIVE`, and dynamic
 linkers must apply all DLS relocations (`DT_DLS_RELR` and unpacked
 `R_RISCV_DLS_RELATIVE`) before invoking any `R_RISCV_IRELATIVE` resolver.
+
+The static relocations `R_RISCV_DLS_LO12_I` (code 77) and `R_RISCV_DLS_LO12_S`
+(code 78) support DLS GOT relaxation (see <<dls-relaxation>>) and are produced
+by the `%dls_lo(label+offset)` assembly relocation operator on uncompressed
+32-bit I-type instructions and uncompressed 32-bit S-type store instructions,
+respectively. `R_RISCV_DLS_LO12_I` is permitted only on scalar integer loads
+(`LOAD` opcode with `funct3` in `{0, 1, 2, 4, 5}`, plus `{3, 6}` on RV64),
+scalar floating-point loads (`LOAD-FP` opcode with `funct3` in `{1, 2, 3, 4}`),
+and `addi` (`OP-IMM` opcode with `funct3 = 0`); `R_RISCV_DLS_LO12_S` is
+permitted only on scalar integer stores (`STORE` opcode with `funct3` in
+`{0, 1, 2}`, plus `3` on RV64) and scalar floating-point stores (`STORE-FP`
+opcode with `funct3` in `{1, 2, 3, 4}`). Vector encodings in
+`LOAD-FP`/`STORE-FP`, other `OP-IMM` instructions, `OP-IMM-32`, and `JALR` are
+invalid with these relocations. Because DLS GOT relaxation is a byte-preserving
+transformation (preserving instruction sizes, section offsets, and marker
+labels without deleting bytes), `%dls_lo(...)` does not emit or require
+`R_RISCV_RELAX`, and DLS GOT relaxation operates independently of
+`.option norelax` (it is controlled at link time via `--no-relax` or
+`-z nodls-relax`).
+
+Each `R_RISCV_DLS_LO12_I` or `R_RISCV_DLS_LO12_S` relocation must reference a
+local (`STB_LOCAL`) marker symbol `label` defined in the same section at a
+pointer-sized GOT load instruction (with `rd != x0`) carrying
+`R_RISCV_PCREL_LO12_I` (with addend `0`) whose local marker references an
+`auipc` instruction carrying `R_RISCV_GOT_HI20` (with matching base register
+`rs1 == rd_hi`, `rd_hi != x0`). The dependent instruction's base register
+`rs1` must match the destination register `rd` of the GOT load at `label`. The
+addend `A` is a signed 32-bit byte offset relative to the target symbol.
+Assemblers and relocatable linkers (`ld -r`) must retain local marker symbols
+referenced by `R_RISCV_DLS_LO12_I` and `R_RISCV_DLS_LO12_S` in the symbol
+table rather than folding them to `STT_SECTION` references, because `r_addend`
+carries the byte offset `A` rather than a section offset. When unrelaxed
+(`Delta_DLS = 0`), the signed 12-bit immediate field is set to `A` (checked
+`-2048 <= A <= 2047`).
+
+A producer may mark a GOT load as a relaxation root (by referencing it from
+`R_RISCV_DLS_LO12_I` or `R_RISCV_DLS_LO12_S`) only if every instruction that
+reads the GOT load's destination register `rd` carries one of those relocations
+referencing the same marker and reads `rd` only as its base register `rs1` (for
+example, not as the stored value `rs2` of an S-type store), and `rd` is not
+live after the last such instruction. Likewise, the `auipc` destination
+register `rd_hi` must be read only by GOT loads carrying `R_RISCV_PCREL_LO12_I`
+that are part of the relaxation group. Static linkers rely on, but cannot
+check, these conditions.
 
 === Sections
 
@@ -2690,6 +2739,104 @@ Relaxation result (relative symbol):
 ----
     auipc   tX, <hi>
     addi    tY, tX, <lo>
+----
+--
+
+[[dls-relaxation]]
+==== DLS GOT Relaxation
+
+  Target Relocation:: R_RISCV_GOT_HI20, R_RISCV_PCREL_LO12_I, R_RISCV_DLS_LO12_I, R_RISCV_DLS_LO12_S
+
+  Description:: This relaxation optimizes GOT-based accesses whose dependent
+  loads, stores, and address-generation instructions are annotated with
+  `R_RISCV_DLS_LO12_I` and `R_RISCV_DLS_LO12_S` (`%dls_lo(label+offset)`),
+  without deleting instruction bytes (preserving instruction offsets and
+  marker labels). For `SHF_DLS` symbols linked with `PT_DLS`, multiple symbols
+  can share a single module-local GOT anchor entry. For local symbols not
+  placed in `PT_DLS`, the GOT load and GOT entry can be eliminated in favor
+  of direct PC-relative addressing.
+
+  Condition::
+  - The target symbol referenced by `R_RISCV_GOT_HI20` is defined and
+  non-preemptible, is not of type `STT_GNU_IFUNC` or `STT_TLS`, and does not
+  have section index `SHN_ABS`.
+
+  - Both `R_RISCV_GOT_HI20` and `R_RISCV_PCREL_LO12_I` have addend `0`.
+
+  - Every GOT load referenced by `R_RISCV_DLS_LO12_I` or `R_RISCV_DLS_LO12_S`
+  has at least one dependent use, and no `R_RISCV_PCREL_LO12_I` or
+  `R_RISCV_PCREL_LO12_S` relocation that is not referenced by a DLS relaxation
+  relocation shares the same `auipc` root.
+
+  Relaxation::
+  - *Shared DLS GOT anchor (`SHF_DLS` symbol with `PT_DLS`)*: Redirect
+  `R_RISCV_GOT_HI20` and `R_RISCV_PCREL_LO12_I` to a shared module-local GOT
+  entry `GOT[anchor_k]` relocated via `R_RISCV_DLS_RELATIVE` (or `DT_DLS_RELR`)
+  to `DLS_BASE + off(anchor_k)`. Biasing `off(anchor_k)` by `+0x800` within
+  each 4 KiB window allows signed 12-bit immediates `[-2048, +2047]` to span
+  the full 4 KiB range `[base_k, base_k + 4095]` using a single GOT entry.
+  Each dependent `R_RISCV_DLS_LO12_I` or `R_RISCV_DLS_LO12_S` receives signed
+  12-bit immediate `imm = (off(target) - off(anchor_k)) + A` (checked
+  `-2048 <= imm <= 2047`). A dependent `addi rd, rs1, 0` with `rd == rs1` and
+  `imm == 0` may be rewritten to `nop` (`addi x0, x0, 0`).
+
+  - *Non-DLS zero-GOT PC-relative folding — primary (local symbol not placed in
+  `PT_DLS`)*: If all dependent uses of each GOT load share a single hi20 value
+  `hi = ((S + A - P_load) + 0x800) >> 12` within +/-2 GiB of `P_load` and
+  every dependent `lo = (S + A - P_load) - (hi << 12)` fits in a signed 12-bit
+  integer, rewrite the root `auipc` to `nop`, rewrite the pointer-sized GOT
+  load `l[w|d] rd, 0(rs1)` to `auipc rd, hi`, and patch each dependent
+  `R_RISCV_DLS_LO12_I` / `R_RISCV_DLS_LO12_S` with `lo` (folding
+  `addi rd, rd, 0` to `nop`).
+
+  - *Non-DLS zero-GOT PC-relative folding — secondary (address
+  materialization)*: Otherwise, if `S - P_hi` is within +/-2 GiB and every
+  dependent addend `A` fits in a signed 12-bit integer, rewrite the root
+  `auipc` to `auipc rd_hi, hi20(S - P_hi)`, rewrite each GOT load to
+  `addi rd, rd_hi, lo12(S - P_hi)`, and resolve dependent instructions with
+  signed 12-bit `A` (folding `addi rd, rd, 0` to `nop`).
+
+  - If PC-relative range is exceeded in either non-DLS folding case, fall back
+  to unrelaxed GOT resolution.
+
+  - If relaxation eliminates all references to `target`'s individual GOT slot,
+  the linker may omit that GOT slot and its dynamic relocation.
+
+  Example::
++
+--
+Relaxation candidate:
+[,asm]
+----
+.Lhi0:
+    auipc   a0, %got_pcrel_hi(target)    # R_RISCV_GOT_HI20 (target)
+.Lload0:
+    l[w|d]  a0, %pcrel_lo(.Lhi0)(a0)     # R_RISCV_PCREL_LO12_I (.Lhi0)
+    lw      a1, %dls_lo(.Lload0+4)(a0)   # R_RISCV_DLS_LO12_I (.Lload0, 4)
+    sw      a1, %dls_lo(.Lload0+8)(a0)   # R_RISCV_DLS_LO12_S (.Lload0, 8)
+    addi    a2, a0, %dls_lo(.Lload0+12)  # R_RISCV_DLS_LO12_I (.Lload0, 12)
+----
+
+Relaxation result (shared DLS GOT anchor, `Delta_DLS = off(target) - off(anchor_k)`):
+[,asm]
+----
+.Lhi0:
+    auipc   a0, %got_pcrel_hi(anchor_k)
+.Lload0:
+    l[w|d]  a0, %pcrel_lo(.Lhi0)(a0)
+    lw      a1, (Delta_DLS + 4)(a0)
+    sw      a1, (Delta_DLS + 8)(a0)
+    addi    a2, a0, (Delta_DLS + 12)
+----
+
+Relaxation result (non-DLS primary zero-GOT PC-relative folding, where `<lo(A)>` is `(S + A - P_load) - (<hi> << 12)`):
+[,asm]
+----
+    nop
+    auipc   a0, <hi>
+    lw      a1, <lo(4)>(a0)
+    sw      a1, <lo(8)>(a0)
+    addi    a2, a0, <lo(12)>
 ----
 --
 
